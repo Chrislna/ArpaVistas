@@ -1,0 +1,449 @@
+USE master;
+GO
+
+SET NOCOUNT ON;
+
+IF OBJECT_ID('tempdb..#ResultadosVistas') IS NOT NULL
+    DROP TABLE #ResultadosVistas;
+
+CREATE TABLE #ResultadosVistas
+(
+    BaseDatos sysname,
+    Vista sysname,
+    Estado nvarchar(50),
+    Mensaje nvarchar(max),
+    Fecha datetime DEFAULT GETDATE()
+);
+
+DECLARE @db sysname;
+DECLARE @ExecSql nvarchar(max);
+DECLARE @PrepSql nvarchar(max);
+
+DECLARE @VistaFacturacionVentas nvarchar(max);
+DECLARE @VistaParteTrabajoHoras nvarchar(max);
+
+------------------------------------------------------------
+-- VISTA 1: V_FacturacionVentas
+------------------------------------------------------------
+SET @VistaFacturacionVentas = N'
+ALTER VIEW dbo.V_FacturacionVentas
+AS
+SELECT
+    CASE
+        WHEN ISDATE(
+            STUFF(
+                STUFF(CONVERT(char(8), apu.FecAsiento_i), 5, 0, ''-''),
+                8,
+                0,
+                ''-''
+            ) + ''T00:00:00''
+        ) = 1 THEN CONVERT(
+            char(10),
+            CONVERT(
+                datetime,
+                STUFF(
+                    STUFF(CONVERT(char(8), apu.FecAsiento_i), 5, 0, ''-''),
+                    8,
+                    0,
+                    ''-''
+                ) + ''T00:00:00'',
+                126
+            ),
+            103
+        )
+        ELSE NULL
+    END AS Fecha,
+
+    CASE
+        WHEN apu.Cuenta_s LIKE ''70501%'' THEN ''Pamplona''
+        WHEN apu.Cuenta_s LIKE ''70502%'' THEN ''Donosti''
+        WHEN apu.Cuenta_s LIKE ''70503%'' THEN ''Valladolid''
+    END AS Sede,
+
+    cli.Codigo_i AS [Codigo cliente],
+    cli.NombreBusqueda_s AS NombreCliente,
+    cliASE.Grupo_s AS [Cod Grupo Cliente],
+
+    exp.Numero_i AS Expediente,
+    exp.Objeto_s AS ExpedienteTexto,
+    exp.TipoFacturacion_by AS [Tipo expediente],
+
+    CASE exp.TipoFacturacion_by
+        WHEN 0 THEN ''Único por Horas''
+        WHEN 1 THEN ''Único bajo Presupuesto''
+        WHEN 2 THEN ''Iguala principal''
+        WHEN 3 THEN ''Iguala secundaria''
+        WHEN 4 THEN ''Pdte. De clasificación''
+        WHEN 5 THEN ''No facturar''
+        WHEN 6 THEN ''Trabajo interno''
+        WHEN 7 THEN ''Nóminas''
+        ELSE ''Desconocido''
+    END AS [Tipo expediente nombre],
+
+    exp.Naturaleza_s,
+    nat.Descrip_s AS [Nombre naturaleza],
+
+    CASE
+        WHEN apu.DebeHaber_by = 0 THEN (-1 * apu.importe_d)
+        ELSE apu.importe_d
+    END AS Importe,
+
+    dpto.Nombre_s AS NombreDepartamentoHistorico,
+
+    CONCAT(exp.Numero_i, '' - '', exp.Objeto_s) AS ExpedienteCompleto,
+
+    CASE
+        WHEN ISDATE(
+            STUFF(
+                STUFF(CONVERT(char(8), exp.[FecInicio_i]), 5, 0, ''-''),
+                8,
+                0,
+                ''-''
+            ) + ''T00:00:00''
+        ) = 1 THEN CONVERT(
+            char(10),
+            CONVERT(
+                datetime,
+                STUFF(
+                    STUFF(CONVERT(char(8), exp.[FecInicio_i]), 5, 0, ''-''),
+                    8,
+                    0,
+                    ''-''
+                ) + ''T00:00:00'',
+                126
+            ),
+            103
+        )
+        ELSE NULL
+    END AS FechaInicioExpediente
+
+FROM dbo.[001Asientos] asi WITH (NOLOCK)
+
+INNER JOIN dbo.[001AsientosApu] apu WITH (NOLOCK)
+    ON asi.Ejercicio_i = apu.Ejercicio_i
+    AND asi.NumAsiento_i = apu.NumAsiento_i
+
+INNER JOIN dbo.Facturas fac WITH (NOLOCK)
+    ON fac.NumArchivo_s = RIGHT(apu.Ejercicio_i, 2)
+        + apu.Diario_s
+        + REPLICATE(''0'', 6 - LEN(RTRIM(apu.NumArchivo_i)))
+        + RTRIM(apu.NumArchivo_i)
+
+INNER JOIN dbo.Clientes cli WITH (NOLOCK)
+    ON fac.Cliente_i = cli.Codigo_i
+
+INNER JOIN dbo.Clientes_ASE cliASE WITH (NOLOCK)
+    ON cli.Codigo_i = cliASE.Codigo_i
+
+INNER JOIN dbo.Expedientes exp WITH (NOLOCK)
+    ON fac.Expediente_i = exp.Numero_i
+
+INNER JOIN dbo.Naturalezas nat WITH (NOLOCK)
+    ON exp.Naturaleza_s = nat.Codigo_s
+
+OUTER APPLY
+(
+    SELECT TOP 1
+        pd.Dpto_s
+    FROM dbo.ProfesionalDptos pd WITH (NOLOCK)
+    WHERE pd.Codigo_i = exp.RespExped_i
+      AND pd.DesdeMesAno_i <= (apu.FecAsiento_i / 100)
+    ORDER BY pd.DesdeMesAno_i DESC
+) pdSel
+
+LEFT JOIN dbo.Dptos dpto WITH (NOLOCK)
+    ON pdSel.Dpto_s = dpto.Codigo_s
+
+WHERE
+    apu.Cuenta_s IN
+    (
+        ''70501001'',
+        ''70501002'',
+        ''70502001'',
+        ''70502'',
+        ''70503001'',
+        ''70503002''
+    )
+    AND asi.Tipo_by = 4;
+';
+
+------------------------------------------------------------
+-- VISTA 2: V_ParteTrabajoHoras
+------------------------------------------------------------
+SET @VistaParteTrabajoHoras = N'
+ALTER VIEW dbo.V_ParteTrabajoHoras
+AS
+SELECT
+  CASE
+    WHEN ISDATE(
+      STUFF(
+        STUFF(CONVERT(char(8), ptl.FecParte_i), 5, 0, ''-''),
+        8,
+        0,
+        ''-''
+      ) + ''T00:00:00''
+    ) = 1 THEN CONVERT(
+      char(10),
+      CONVERT(
+        datetime,
+        STUFF(
+          STUFF(CONVERT(char(8), ptl.FecParte_i), 5, 0, ''-''),
+          8,
+          0,
+          ''-''
+        ) + ''T00:00:00'',
+        126
+      ),
+      103
+    )
+    ELSE NULL
+  END AS Fecha,
+
+  CASE
+    WHEN ISDATE(
+      STUFF(
+        STUFF(CONVERT(char(8), ptl.FecParte_i), 5, 0, ''-''),
+        8,
+        0,
+        ''-''
+      ) + ''T00:00:00''
+    ) = 1 THEN CONVERT(
+      date,
+      STUFF(
+        STUFF(
+          CONVERT(char(8), ptl.FecParte_i),
+          5,
+          0,
+          ''-''
+        ),
+        8,
+        0,
+        ''-''
+      ),
+      23
+    )
+    ELSE NULL
+  END AS FechaOrden,
+
+  pro.Codigo_i AS [Código empleado],
+  pro.Nombre_s AS [Nombre empleado],
+  ptl.Expediente_i AS Expediente,
+  exp.TipoFacturacion_by AS [Tipo Facturacion],
+
+  CASE exp.TipoFacturacion_by
+    WHEN 0 THEN ''Único por Horas''
+    WHEN 1 THEN ''Único bajo Presupuesto''
+    WHEN 2 THEN ''Iguala principal''
+    WHEN 3 THEN ''Iguala secundaria''
+    WHEN 4 THEN ''Pdte. De clasificación''
+    WHEN 5 THEN ''No facturar''
+    WHEN 6 THEN ''Trabajo interno''
+    WHEN 7 THEN ''Nóminas''
+    ELSE ''Desconocido''
+  END AS TipoFacturacionNombre,
+
+  exp.Naturaleza_s AS Naturaleza,
+  nat.Descrip_s AS [Nombre naturaleza],
+  exp.Cliente_i AS [Código de cliente],
+  cli.NombreBusqueda_s AS [Nombre del cliente],
+  cliASE.Grupo_s AS [Cod Grupo Cliente],
+  ptl.Dpto_s AS [Cod departamento],
+  dpto.Nombre_s AS [Nombre departamento],
+  del.Nombre_s AS Sede,
+
+  CASE
+    WHEN ISNULL(pcSel.HorasTrabajo_i, 0) = 0 THEN 0
+    ELSE (
+      CAST(ISNULL(pcSel.Sueldo_d, 0) AS decimal(18, 2))
+      + CAST(ISNULL(pcSel.SegSocial_d, 0) AS decimal(18, 2))
+      + CAST(ISNULL(pcSel.OtrosGastos_d, 0) AS decimal(18, 2))
+    ) / CAST(pcSel.HorasTrabajo_i AS decimal(18, 2))
+  END AS [Precio hora calculado (No usar por ahora)],
+
+  ISNULL(pcSel.PrecioHora_d, 0) AS [Precio hora],
+  ISNULL(ptl.TiempoTrabaja_i, 0) AS Tiempo,
+
+  CONCAT(exp.Numero_i, '' - '', exp.Objeto_s) AS ExpedienteCompleto,
+
+  CASE
+    WHEN ISDATE(
+        STUFF(
+            STUFF(CONVERT(char(8), exp.[FecInicio_i]), 5, 0, ''-''),
+            8,
+            0,
+            ''-''
+        ) + ''T00:00:00''
+    ) = 1 THEN CONVERT(
+        char(10),
+        CONVERT(
+            datetime,
+            STUFF(
+                STUFF(CONVERT(char(8), exp.[FecInicio_i]), 5, 0, ''-''),
+                8,
+                0,
+                ''-''
+            ) + ''T00:00:00'',
+            126
+        ),
+        103
+    )
+    ELSE NULL
+  END AS FechaInicioExpediente
+
+FROM dbo.ParteTrabajoLin ptl WITH (NOLOCK)
+
+INNER JOIN dbo.Profesional pro WITH (NOLOCK)
+    ON ptl.Profesional_i = pro.Codigo_i
+
+INNER JOIN dbo.Expedientes exp WITH (NOLOCK)
+    ON ptl.Expediente_i = exp.Numero_i
+
+INNER JOIN dbo.Clientes cli WITH (NOLOCK)
+    ON exp.Cliente_i = cli.Codigo_i
+
+INNER JOIN dbo.Clientes_ASE cliASE WITH (NOLOCK)
+    ON cli.Codigo_i = cliASE.Codigo_i
+
+INNER JOIN dbo.Dptos dpto WITH (NOLOCK)
+    ON ptl.Dpto_s = dpto.Codigo_s
+
+INNER JOIN dbo.Naturalezas nat WITH (NOLOCK)
+    ON exp.Naturaleza_s = nat.Codigo_s
+
+INNER JOIN dbo.Delegaciones del WITH (NOLOCK)
+    ON dpto.Delegacion_s = del.Codigo_s
+
+OUTER APPLY
+(
+    SELECT TOP 1
+      pc.Codigo_i,
+      pc.DesdeMesAno_i,
+      pc.HorasTrabajo_i,
+      pc.Sueldo_d,
+      pc.SegSocial_d,
+      pc.OtrosGastos_d,
+      pc.PrecioHora_d
+    FROM dbo.ProfesionalCostos pc WITH (NOLOCK)
+    WHERE pc.Codigo_i = ptl.Profesional_i
+      AND pc.DesdeMesAno_i <= CASE
+        WHEN ISDATE(CONVERT(char(8), ptl.FecParte_i)) = 1 THEN
+            YEAR(CONVERT(datetime, CONVERT(char(8), ptl.FecParte_i), 112)) * 100
+            + MONTH(CONVERT(datetime, CONVERT(char(8), ptl.FecParte_i), 112))
+        ELSE NULL
+      END
+    ORDER BY pc.DesdeMesAno_i DESC
+) pcSel;
+';
+
+------------------------------------------------------------
+-- CURSOR DE BBDD OBJETIVO
+-- Patrón:
+-- 3 letras + 4 números: ERP0001
+-- 4 letras + 4 números: ARPA0001
+------------------------------------------------------------
+DECLARE cur CURSOR LOCAL FAST_FORWARD FOR
+SELECT name
+FROM sys.databases
+WHERE database_id > 4
+  AND state_desc = N'ONLINE'
+  AND is_read_only = 0
+  AND source_database_id IS NULL
+  AND HAS_DBACCESS(name) = 1
+  AND
+  (
+  name COLLATE Latin1_General_BIN2 LIKE N'ARP[0-9][0-9][0-9][0-9]'
+     --   name COLLATE Latin1_General_BIN2 LIKE N'[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9]'
+   --  OR name COLLATE Latin1_General_BIN2 LIKE N'[A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9]'
+  )
+ORDER BY name;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @db;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    --------------------------------------------------------
+    -- V_FacturacionVentas
+    --------------------------------------------------------
+    BEGIN TRY
+        SET @PrepSql = N'
+IF OBJECT_ID(N''dbo.V_FacturacionVentas'', N''V'') IS NULL
+BEGIN
+    EXEC(N''CREATE VIEW dbo.V_FacturacionVentas AS SELECT 1 AS Dummy'');
+END;
+';
+
+        SET @ExecSql = N'EXEC ' + QUOTENAME(@db) + N'.sys.sp_executesql @Sql;';
+
+        EXEC sys.sp_executesql
+            @ExecSql,
+            N'@Sql nvarchar(max)',
+            @Sql = @PrepSql;
+
+        EXEC sys.sp_executesql
+            @ExecSql,
+            N'@Sql nvarchar(max)',
+            @Sql = @VistaFacturacionVentas;
+
+        INSERT INTO #ResultadosVistas(BaseDatos, Vista, Estado, Mensaje)
+        VALUES (@db, N'V_FacturacionVentas', N'OK', N'Vista creada/actualizada correctamente');
+    END TRY
+    BEGIN CATCH
+        INSERT INTO #ResultadosVistas(BaseDatos, Vista, Estado, Mensaje)
+        VALUES (@db, N'V_FacturacionVentas', N'ERROR', ERROR_MESSAGE());
+    END CATCH;
+
+    --------------------------------------------------------
+    -- V_ParteTrabajoHoras
+    --------------------------------------------------------
+    BEGIN TRY
+        SET @PrepSql = N'
+IF OBJECT_ID(N''dbo.V_ParteTrabajoHoras'', N''V'') IS NULL
+BEGIN
+    EXEC(N''CREATE VIEW dbo.V_ParteTrabajoHoras AS SELECT 1 AS Dummy'');
+END;
+';
+
+        SET @ExecSql = N'EXEC ' + QUOTENAME(@db) + N'.sys.sp_executesql @Sql;';
+
+        EXEC sys.sp_executesql
+            @ExecSql,
+            N'@Sql nvarchar(max)',
+            @Sql = @PrepSql;
+
+        EXEC sys.sp_executesql
+            @ExecSql,
+            N'@Sql nvarchar(max)',
+            @Sql = @VistaParteTrabajoHoras;
+
+        INSERT INTO #ResultadosVistas(BaseDatos, Vista, Estado, Mensaje)
+        VALUES (@db, N'V_ParteTrabajoHoras', N'OK', N'Vista creada/actualizada correctamente');
+    END TRY
+    BEGIN CATCH
+        INSERT INTO #ResultadosVistas(BaseDatos, Vista, Estado, Mensaje)
+        VALUES (@db, N'V_ParteTrabajoHoras', N'ERROR', ERROR_MESSAGE());
+    END CATCH;
+
+    FETCH NEXT FROM cur INTO @db;
+END
+
+CLOSE cur;
+DEALLOCATE cur;
+
+------------------------------------------------------------
+-- RESUMEN FINAL
+------------------------------------------------------------
+SELECT
+    BaseDatos,
+    Vista,
+    Estado,
+    Mensaje,
+    Fecha
+FROM #ResultadosVistas
+ORDER BY
+    CASE Estado
+        WHEN N'ERROR' THEN 1
+        ELSE 2
+    END,
+    BaseDatos,
+    Vista;
